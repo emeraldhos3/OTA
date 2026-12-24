@@ -1,0 +1,268 @@
+name: Build & Publish emerald OTA (Intelion Cloud)
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_branch:
+        description: "emeraldhos3/manifest branch"
+        required: true
+        default: "cnb-q2"
+      lunch_target:
+        description: "Lunch target"
+        required: true
+        default: "lineage_emerald-cp4a-userdebug"
+      evo_version:
+        description: "Evolution X version (e.g. 12.5)"
+        required: true
+        default: "12.5"
+      build_type:
+        description: "EVO_BUILD_TYPE"
+        type: choice
+        options:
+          - Unofficial
+          - Official
+        default: Unofficial
+      skip_prepare:
+        description: "Skip prepare-server.sh (if server is already prepared)"
+        type: boolean
+        default: false
+      build_incremental:
+        description: "Generate incremental OTA if previous target-files.zip exists on server"
+        type: boolean
+        default: false
+      prev_target_files:
+        description: "Path to previous target-files.zip on server (for incremental OTA)"
+        required: false
+        default: ""
+      download_base_url:
+        description: "Public base URL where OTA zip will be hosted (optional; overrides release URL)"
+        required: false
+        default: ""
+      changelog:
+        description: "Short changelog entry"
+        required: false
+        default: "Maintenance build"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: emerald-intelion-build
+  cancel-in-progress: false
+
+jobs:
+  build-ota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      INTELION_API_KEY: ${{ secrets.INTELION_API_KEY }}
+      INTELION_SERVER_ID: ${{ secrets.INTELION_SERVER_ID }}
+      INTELION_API_BASE: ${{ vars.INTELION_API_BASE || 'https://intelion.cloud/api/v2' }}
+      INTELION_START_BODY: ${{ vars.INTELION_START_BODY || '{"action":"start"}' }}
+      INTELION_STOP_BODY: ${{ vars.INTELION_STOP_BODY || '{"action":"stop"}' }}
+      REMOTE_USER: ${{ vars.INTELION_SSH_USER || 'builder' }}
+      REMOTE_PORT: ${{ vars.INTELION_SSH_PORT || '22' }}
+      REMOTE_WORKDIR: ${{ vars.INTELION_WORKDIR || '/home/builder/evox' }}
+
+    steps:
+      - name: Checkout OTA repository
+        uses: actions/checkout@v4
+
+      - name: Validate required secrets
+        run: |
+          for v in INTELION_API_KEY INTELION_SERVER_ID; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing secret: $v"
+              exit 1
+            fi
+          done
+          if [ -z "${{ secrets.SSH_PRIVATE_KEY }}" ]; then
+            echo "::error::Missing secret: SSH_PRIVATE_KEY"
+            exit 1
+          fi
+
+      - name: Start Intelion Cloud server
+        id: start_server
+        run: |
+          python3 scripts/intelion_control.py start
+          python3 scripts/intelion_control.py wait-running --timeout 900 --poll 15
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          REMOTE_HOST: ${{ vars.INTELION_SSH_HOST || steps.start_server.outputs.host }}
+        run: |
+          if [ -z "$REMOTE_HOST" ]; then
+            echo "::error::Could not determine server host/IP"
+            exit 1
+          fi
+          echo "REMOTE_HOST=$REMOTE_HOST" >> "$GITHUB_ENV"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_intelion
+          chmod 600 ~/.ssh/id_intelion
+          for i in $(seq 1 30); do
+            if ssh -i ~/.ssh/id_intelion -p "$REMOTE_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "$REMOTE_USER@$REMOTE_HOST" "echo ready"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::SSH did not become ready on $REMOTE_HOST:$REMOTE_PORT"
+          exit 1
+
+      - name: Run full sync, patch and build on Intelion server
+        env:
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+          LUNCH_TARGET: ${{ inputs.lunch_target }}
+          EVO_BUILD_TYPE: ${{ inputs.build_type }}
+          SKIP_PREPARE: ${{ inputs.skip_prepare }}
+          BUILD_INCREMENTAL: ${{ inputs.build_incremental }}
+          PREV_TARGET_FILES: ${{ inputs.prev_target_files }}
+        run: |
+          ssh -i ~/.ssh/id_intelion -p "$REMOTE_PORT" -o StrictHostKeyChecking=accept-new \
+            "$REMOTE_USER@$REMOTE_HOST" bash -s -- \
+            "$REMOTE_WORKDIR" "$MANIFEST_BRANCH" "$LUNCH_TARGET" "$EVO_BUILD_TYPE" \
+            "$SKIP_PREPARE" "$BUILD_INCREMENTAL" "$PREV_TARGET_FILES" << 'EOF'
+          set -euo pipefail
+          WORKDIR="$1"
+          MANIFEST_BRANCH="$2"
+          LUNCH_TARGET="$3"
+          EVO_BUILD_TYPE="$4"
+          SKIP_PREPARE="$5"
+          BUILD_INCREMENTAL="$6"
+          PREV_TARGET_FILES="$7"
+
+          mkdir -p "$WORKDIR"
+          if [ ! -d "$WORKDIR/manifest-repo/.git" ]; then
+            git clone --depth 1 -b "$MANIFEST_BRANCH" https://github.com/emeraldhos3/manifest.git "$WORKDIR/manifest-repo"
+          else
+            git -C "$WORKDIR/manifest-repo" fetch origin "$MANIFEST_BRANCH" --depth 1
+            git -C "$WORKDIR/manifest-repo" checkout "$MANIFEST_BRANCH"
+            git -C "$WORKDIR/manifest-repo" reset --hard "origin/$MANIFEST_BRANCH"
+          fi
+
+          if [ "$SKIP_PREPARE" != "true" ]; then
+            sudo "$WORKDIR/manifest-repo/scripts/prepare-server.sh"
+          fi
+
+          "$WORKDIR/manifest-repo/scripts/sync-sources.sh" --branch "$MANIFEST_BRANCH" "$WORKDIR/src"
+          cd "$WORKDIR/src"
+          ./device/xiaomi/emerald/build/apply-patches.sh
+
+          export EVO_BUILD_TYPE
+          set +u
+          source build/envsetup.sh
+          lunch "$LUNCH_TARGET"
+          set -u
+          m evolution
+
+          OUT_DIR="$WORKDIR/src/out/target/product/emerald"
+          ART_DIR="$WORKDIR/artifacts"
+          rm -rf "$ART_DIR"
+          mkdir -p "$ART_DIR"
+
+          FULL_ZIP=$(ls -1t "$OUT_DIR"/EvolutionX-*.zip | head -n 1)
+          cp -f "$FULL_ZIP" "$ART_DIR/"
+
+          TF_ZIP=$(ls -1t "$OUT_DIR"/obj/PACKAGING/target_files_intermediates/*-target_files*.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$TF_ZIP" ]; then
+            cp -f "$TF_ZIP" "$ART_DIR/latest-target_files.zip"
+          fi
+
+          if [ "$BUILD_INCREMENTAL" = "true" ] && [ -n "$PREV_TARGET_FILES" ] && [ -f "$PREV_TARGET_FILES" ] && [ -n "$TF_ZIP" ]; then
+            INC_NAME="incremental-$(basename "$FULL_ZIP")"
+            ota_from_target_files -i "$PREV_TARGET_FILES" "$TF_ZIP" "$ART_DIR/$INC_NAME"
+          fi
+
+          (cd "$ART_DIR" && sha256sum *.zip > SHA256SUMS.txt)
+          ls -lh "$ART_DIR"
+          EOF
+
+      - name: Pull build artifacts from server
+        run: |
+          mkdir -p artifacts
+          scp -i ~/.ssh/id_intelion -P "$REMOTE_PORT" -o StrictHostKeyChecking=accept-new \
+            "$REMOTE_USER@$REMOTE_HOST:$REMOTE_WORKDIR/artifacts/*" artifacts/
+          ls -lh artifacts
+
+      - name: Upload artifacts via custom UPLOAD_CMD (optional)
+        if: ${{ env.UPLOAD_CMD != '' }}
+        env:
+          UPLOAD_CMD: ${{ secrets.UPLOAD_CMD }}
+        run: |
+          bash -c "$UPLOAD_CMD"
+
+      - name: Publish incremental OTA to GitHub Release (if <= 1.95 GiB)
+        id: gh_release
+        run: |
+          set -euo pipefail
+          TAG="emerald-$(date +%Y%m%d-%H%M)"
+          UPLOAD_FILES=()
+          for z in artifacts/*.zip; do
+            [ -f "$z" ] || continue
+            size=$(stat -c%s "$z")
+            if [ "$size" -le 2093796556 ]; then
+              UPLOAD_FILES+=("$z")
+            else
+              echo "::warning::Skipping $z ($size bytes > GitHub Releases ~2 GiB limit). Use UPLOAD_CMD or external hosting."
+            fi
+          done
+          if [ "${#UPLOAD_FILES[@]}" -gt 0 ]; then
+            gh release create "$TAG" "${UPLOAD_FILES[@]}" artifacts/SHA256SUMS.txt \
+              --title "Evolution X emerald $TAG" \
+              --notes "${{ inputs.changelog }}"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Update builds/emerald.json and changelogs/emerald.txt
+        env:
+          EVO_VERSION: ${{ inputs.evo_version }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          DOWNLOAD_BASE_URL: ${{ inputs.download_base_url }}
+          RELEASE_TAG: ${{ steps.gh_release.outputs.tag }}
+          CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          set -euo pipefail
+          OTA_ZIP=$(ls -1t artifacts/incremental-*.zip artifacts/EvolutionX-*.zip 2>/dev/null | head -n 1 || true)
+          if [ -z "$OTA_ZIP" ]; then
+            echo "::error::No OTA zip found in artifacts/"
+            exit 1
+          fi
+          FNAME=$(basename "$OTA_ZIP")
+          if [ -n "$DOWNLOAD_BASE_URL" ]; then
+            URL="${DOWNLOAD_BASE_URL%/}/$FNAME"
+          elif [ -n "$RELEASE_TAG" ]; then
+            URL="https://github.com/${{ github.repository }}/releases/download/$RELEASE_TAG/$FNAME"
+          else
+            URL=""
+          fi
+          if [ -n "$URL" ]; then
+            python3 scripts/generate_ota_json.py \
+              --zip "$OTA_ZIP" \
+              --download-url "$URL" \
+              --version "$EVO_VERSION" \
+              --build-type "$BUILD_TYPE" \
+              --out builds/emerald.json
+            {
+              echo "=== $(date -u +%Y-%m-%d) ($FNAME) ==="
+              echo "$CHANGELOG"
+              echo
+              cat changelogs/emerald.txt
+            } > changelogs/emerald.txt.new
+            mv changelogs/emerald.txt.new changelogs/emerald.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add builds/emerald.json changelogs/emerald.txt
+            git commit -m "emerald: OTA metadata for $FNAME"
+            git push
+          else
+            echo "::warning::No public URL available for $FNAME; skipping builds/emerald.json commit."
+          fi
+
+      - name: ALWAYS stop Intelion Cloud server
+        if: always()
+        run: |
+          python3 scripts/intelion_control.py stop || true
+          python3 scripts/intelion_control.py wait-stopped --timeout 300 --poll 10 || true

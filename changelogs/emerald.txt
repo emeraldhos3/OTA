@@ -1,0 +1,2 @@
+=== Evolution X — Xiaomi emerald ===
+Initial OTA repository setup (branch: cnb-q2, HyperOS 4, GKI 6.12.92).
