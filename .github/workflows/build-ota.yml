@@ -25,17 +25,25 @@ on:
       skip_prepare:
         description: "Skip prepare-server.sh (if server is already prepared)"
         type: boolean
+        default: true
+      skip_sync:
+        description: "Skip repo sync (resume/rebuild existing /home/builder/evox)"
+        type: boolean
         default: false
       build_incremental:
         description: "Generate incremental OTA if previous target-files.zip exists on server"
         type: boolean
         default: false
       prev_target_files:
-        description: "Path to previous target-files.zip on server (for incremental OTA)"
+        description: "Path to previous target-files.zip on server"
         required: false
         default: ""
+      upload_pixeldrain:
+        description: "Upload built OTA zip to Pixeldrain (requires PIXELDRAIN_API_KEY secret)"
+        type: boolean
+        default: true
       download_base_url:
-        description: "Public base URL where OTA zip will be hosted (optional; overrides release URL)"
+        description: "Override public base URL for builds/emerald.json (optional)"
         required: false
         default: ""
       changelog:
@@ -58,11 +66,10 @@ jobs:
       INTELION_API_KEY: ${{ secrets.INTELION_API_KEY }}
       INTELION_SERVER_ID: ${{ secrets.INTELION_SERVER_ID }}
       INTELION_API_BASE: ${{ vars.INTELION_API_BASE || 'https://intelion.cloud/api/v2' }}
-      INTELION_START_BODY: ${{ vars.INTELION_START_BODY || '{"action":"start"}' }}
-      INTELION_STOP_BODY: ${{ vars.INTELION_STOP_BODY || '{"action":"stop"}' }}
-      REMOTE_USER: ${{ vars.INTELION_SSH_USER || 'builder' }}
+      REMOTE_USER: ${{ vars.INTELION_SSH_USER || 'root' }}
       REMOTE_PORT: ${{ vars.INTELION_SSH_PORT || '22' }}
-      REMOTE_WORKDIR: ${{ vars.INTELION_WORKDIR || '/home/builder/evox' }}
+      BUILD_USER: ${{ vars.INTELION_BUILD_USER || 'builder' }}
+      BUILD_DIR: ${{ vars.INTELION_WORKDIR || '/home/builder/evox' }}
 
     steps:
       - name: Checkout OTA repository
@@ -80,6 +87,11 @@ jobs:
             echo "::error::Missing secret: SSH_PRIVATE_KEY"
             exit 1
           fi
+
+      - name: Check Intelion server status & balance
+        run: |
+          python3 scripts/intelion_control.py status
+          python3 scripts/intelion_control.py can-start
 
       - name: Start Intelion Cloud server
         id: start_server
@@ -116,37 +128,57 @@ jobs:
           LUNCH_TARGET: ${{ inputs.lunch_target }}
           EVO_BUILD_TYPE: ${{ inputs.build_type }}
           SKIP_PREPARE: ${{ inputs.skip_prepare }}
+          SKIP_SYNC: ${{ inputs.skip_sync }}
           BUILD_INCREMENTAL: ${{ inputs.build_incremental }}
           PREV_TARGET_FILES: ${{ inputs.prev_target_files }}
         run: |
           ssh -i ~/.ssh/id_intelion -p "$REMOTE_PORT" -o StrictHostKeyChecking=accept-new \
             "$REMOTE_USER@$REMOTE_HOST" bash -s -- \
-            "$REMOTE_WORKDIR" "$MANIFEST_BRANCH" "$LUNCH_TARGET" "$EVO_BUILD_TYPE" \
-            "$SKIP_PREPARE" "$BUILD_INCREMENTAL" "$PREV_TARGET_FILES" << 'EOF'
+            "$BUILD_USER" "$BUILD_DIR" "$MANIFEST_BRANCH" "$LUNCH_TARGET" \
+            "$EVO_BUILD_TYPE" "$SKIP_PREPARE" "$SKIP_SYNC" \
+            "$BUILD_INCREMENTAL" "$PREV_TARGET_FILES" << 'EOF'
           set -euo pipefail
-          WORKDIR="$1"
-          MANIFEST_BRANCH="$2"
-          LUNCH_TARGET="$3"
-          EVO_BUILD_TYPE="$4"
-          SKIP_PREPARE="$5"
-          BUILD_INCREMENTAL="$6"
-          PREV_TARGET_FILES="$7"
+          BUILD_USER="$1"
+          BUILD_DIR="$2"
+          MANIFEST_BRANCH="$3"
+          LUNCH_TARGET="$4"
+          EVO_BUILD_TYPE="$5"
+          SKIP_PREPARE="$6"
+          SKIP_SYNC="$7"
+          BUILD_INCREMENTAL="$8"
+          PREV_TARGET_FILES="$9"
 
-          mkdir -p "$WORKDIR"
-          if [ ! -d "$WORKDIR/manifest-repo/.git" ]; then
-            git clone --depth 1 -b "$MANIFEST_BRANCH" https://github.com/emeraldhos3/manifest.git "$WORKDIR/manifest-repo"
+          MANIFEST_DIR="/home/$BUILD_USER/manifest-repo"
+          if [ ! -d "$MANIFEST_DIR/.git" ]; then
+            su - "$BUILD_USER" -c "git clone --depth 1 -b '$MANIFEST_BRANCH' https://github.com/emeraldhos3/manifest.git '$MANIFEST_DIR'"
           else
-            git -C "$WORKDIR/manifest-repo" fetch origin "$MANIFEST_BRANCH" --depth 1
-            git -C "$WORKDIR/manifest-repo" checkout "$MANIFEST_BRANCH"
-            git -C "$WORKDIR/manifest-repo" reset --hard "origin/$MANIFEST_BRANCH"
+            su - "$BUILD_USER" -c "git -C '$MANIFEST_DIR' fetch origin '$MANIFEST_BRANCH' --depth 1 && git -C '$MANIFEST_DIR' checkout '$MANIFEST_BRANCH' && git -C '$MANIFEST_DIR' reset --hard 'origin/$MANIFEST_BRANCH'"
           fi
 
           if [ "$SKIP_PREPARE" != "true" ]; then
-            sudo "$WORKDIR/manifest-repo/scripts/prepare-server.sh"
+            "$MANIFEST_DIR/scripts/prepare-server.sh"
           fi
 
-          "$WORKDIR/manifest-repo/scripts/sync-sources.sh" --branch "$MANIFEST_BRANCH" "$WORKDIR/src"
-          cd "$WORKDIR/src"
+          su - "$BUILD_USER" -c "bash -s" -- \
+            "$BUILD_DIR" "$MANIFEST_DIR" "$MANIFEST_BRANCH" "$LUNCH_TARGET" \
+            "$EVO_BUILD_TYPE" "$SKIP_SYNC" "$BUILD_INCREMENTAL" "$PREV_TARGET_FILES" << 'INNER'
+          set -euo pipefail
+          BUILD_DIR="$1"
+          MANIFEST_DIR="$2"
+          MANIFEST_BRANCH="$3"
+          LUNCH_TARGET="$4"
+          EVO_BUILD_TYPE="$5"
+          SKIP_SYNC="$6"
+          BUILD_INCREMENTAL="$7"
+          PREV_TARGET_FILES="$8"
+
+          mkdir -p "$BUILD_DIR"
+          if [ "$SKIP_SYNC" != "true" ]; then
+            "$MANIFEST_DIR/scripts/sync-sources.sh" --branch "$MANIFEST_BRANCH" "$BUILD_DIR"
+          fi
+
+          cd "$BUILD_DIR"
+          rm -rf vendor/xiaomi/emerald-platform-deps
           ./device/xiaomi/emerald/build/apply-patches.sh
 
           export EVO_BUILD_TYPE
@@ -156,8 +188,8 @@ jobs:
           set -u
           m evolution
 
-          OUT_DIR="$WORKDIR/src/out/target/product/emerald"
-          ART_DIR="$WORKDIR/artifacts"
+          OUT_DIR="$BUILD_DIR/out/target/product/emerald"
+          ART_DIR="$BUILD_DIR/artifacts"
           rm -rf "$ART_DIR"
           mkdir -p "$ART_DIR"
 
@@ -176,21 +208,40 @@ jobs:
 
           (cd "$ART_DIR" && sha256sum *.zip > SHA256SUMS.txt)
           ls -lh "$ART_DIR"
+          INNER
           EOF
 
       - name: Pull build artifacts from server
         run: |
           mkdir -p artifacts
           scp -i ~/.ssh/id_intelion -P "$REMOTE_PORT" -o StrictHostKeyChecking=accept-new \
-            "$REMOTE_USER@$REMOTE_HOST:$REMOTE_WORKDIR/artifacts/*" artifacts/
+            "$REMOTE_USER@$REMOTE_HOST:$BUILD_DIR/artifacts/*" artifacts/
           ls -lh artifacts
 
-      - name: Upload artifacts via custom UPLOAD_CMD (optional)
-        if: ${{ env.UPLOAD_CMD != '' }}
+      - name: Upload OTA zip to Pixeldrain (optional)
+        id: pixeldrain
+        if: ${{ inputs.upload_pixeldrain == true }}
         env:
-          UPLOAD_CMD: ${{ secrets.UPLOAD_CMD }}
+          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
         run: |
-          bash -c "$UPLOAD_CMD"
+          set -euo pipefail
+          if [ -z "$PIXELDRAIN_API_KEY" ]; then
+            echo "::warning::PIXELDRAIN_API_KEY not set; skipping Pixeldrain upload."
+            exit 0
+          fi
+          OTA_ZIP=$(ls -1t artifacts/incremental-*.zip artifacts/EvolutionX-*.zip 2>/dev/null | head -n 1 || true)
+          if [ -z "$OTA_ZIP" ]; then
+            echo "::warning::No OTA zip found for Pixeldrain upload."
+            exit 0
+          fi
+          FNAME=$(basename "$OTA_ZIP")
+          RESP=$(curl -sS --fail-with-body -u ":$PIXELDRAIN_API_KEY" -T "$OTA_ZIP" "https://pixeldrain.com/api/file/$FNAME")
+          echo "Pixeldrain response: $RESP"
+          PD_ID=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("id",""))' "$RESP")
+          if [ -n "$PD_ID" ]; then
+            echo "url=https://pixeldrain.com/api/file/$PD_ID?download" >> "$GITHUB_OUTPUT"
+            echo "page=https://pixeldrain.com/u/$PD_ID" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish incremental OTA to GitHub Release (if <= 1.95 GiB)
         id: gh_release
@@ -204,7 +255,7 @@ jobs:
             if [ "$size" -le 2093796556 ]; then
               UPLOAD_FILES+=("$z")
             else
-              echo "::warning::Skipping $z ($size bytes > GitHub Releases ~2 GiB limit). Use UPLOAD_CMD or external hosting."
+              echo "::warning::Skipping $z ($size bytes > GitHub Releases ~2 GiB limit)."
             fi
           done
           if [ "${#UPLOAD_FILES[@]}" -gt 0 ]; then
@@ -221,6 +272,7 @@ jobs:
           EVO_VERSION: ${{ inputs.evo_version }}
           BUILD_TYPE: ${{ inputs.build_type }}
           DOWNLOAD_BASE_URL: ${{ inputs.download_base_url }}
+          PD_URL: ${{ steps.pixeldrain.outputs.url }}
           RELEASE_TAG: ${{ steps.gh_release.outputs.tag }}
           CHANGELOG: ${{ inputs.changelog }}
         run: |
@@ -233,6 +285,8 @@ jobs:
           FNAME=$(basename "$OTA_ZIP")
           if [ -n "$DOWNLOAD_BASE_URL" ]; then
             URL="${DOWNLOAD_BASE_URL%/}/$FNAME"
+          elif [ -n "$PD_URL" ]; then
+            URL="$PD_URL"
           elif [ -n "$RELEASE_TAG" ]; then
             URL="https://github.com/${{ github.repository }}/releases/download/$RELEASE_TAG/$FNAME"
           else
