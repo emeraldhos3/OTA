@@ -30,6 +30,10 @@ on:
         description: "Skip repo sync (resume/rebuild existing /home/builder/evox)"
         type: boolean
         default: false
+      force_sync:
+        description: "Pass --force-sync to repo sync (needed for cnb -> cnb-q2 branch/remote switches)"
+        type: boolean
+        default: true
       build_incremental:
         description: "Generate incremental OTA if previous target-files.zip exists on server"
         type: boolean
@@ -129,6 +133,7 @@ jobs:
           EVO_BUILD_TYPE: ${{ inputs.build_type }}
           SKIP_PREPARE: ${{ inputs.skip_prepare }}
           SKIP_SYNC: ${{ inputs.skip_sync }}
+          FORCE_SYNC: ${{ inputs.force_sync }}
           BUILD_INCREMENTAL: ${{ inputs.build_incremental }}
           PREV_TARGET_FILES: ${{ inputs.prev_target_files }}
         run: |
@@ -136,7 +141,7 @@ jobs:
             "$REMOTE_USER@$REMOTE_HOST" bash -s -- \
             "$BUILD_USER" "$BUILD_DIR" "$MANIFEST_BRANCH" "$LUNCH_TARGET" \
             "$EVO_BUILD_TYPE" "$SKIP_PREPARE" "$SKIP_SYNC" \
-            "$BUILD_INCREMENTAL" "$PREV_TARGET_FILES" << 'EOF'
+            "$BUILD_INCREMENTAL" "$PREV_TARGET_FILES" "$FORCE_SYNC" << 'EOF'
           set -euo pipefail
           BUILD_USER="$1"
           BUILD_DIR="$2"
@@ -147,38 +152,53 @@ jobs:
           SKIP_SYNC="$7"
           BUILD_INCREMENTAL="$8"
           PREV_TARGET_FILES="$9"
+          FORCE_SYNC="${10}"
 
           MANIFEST_DIR="/home/$BUILD_USER/manifest-repo"
           if [ ! -d "$MANIFEST_DIR/.git" ]; then
             su - "$BUILD_USER" -c "git clone --depth 1 -b '$MANIFEST_BRANCH' https://github.com/emeraldhos3/manifest.git '$MANIFEST_DIR'"
           else
-            su - "$BUILD_USER" -c "git -C '$MANIFEST_DIR' fetch origin '$MANIFEST_BRANCH' --depth 1 && git -C '$MANIFEST_DIR' checkout '$MANIFEST_BRANCH' && git -C '$MANIFEST_DIR' reset --hard 'origin/$MANIFEST_BRANCH'"
+            su - "$BUILD_USER" -c "git -C '$MANIFEST_DIR' fetch --depth 1 origin '+refs/heads/$MANIFEST_BRANCH:refs/remotes/origin/$MANIFEST_BRANCH' && git -C '$MANIFEST_DIR' checkout -B '$MANIFEST_BRANCH' 'origin/$MANIFEST_BRANCH'"
           fi
 
           if [ "$SKIP_PREPARE" != "true" ]; then
             "$MANIFEST_DIR/scripts/prepare-server.sh"
           fi
 
-          su - "$BUILD_USER" -c "bash -s" -- \
-            "$BUILD_DIR" "$MANIFEST_DIR" "$MANIFEST_BRANCH" "$LUNCH_TARGET" \
-            "$EVO_BUILD_TYPE" "$SKIP_SYNC" "$BUILD_INCREMENTAL" "$PREV_TARGET_FILES" << 'INNER'
+          export BUILD_DIR MANIFEST_DIR MANIFEST_BRANCH LUNCH_TARGET EVO_BUILD_TYPE SKIP_SYNC FORCE_SYNC BUILD_INCREMENTAL PREV_TARGET_FILES
+          su - "$BUILD_USER" -w BUILD_DIR,MANIFEST_DIR,MANIFEST_BRANCH,LUNCH_TARGET,EVO_BUILD_TYPE,SKIP_SYNC,FORCE_SYNC,BUILD_INCREMENTAL,PREV_TARGET_FILES -c 'bash -s' << 'INNER'
           set -euo pipefail
-          BUILD_DIR="$1"
-          MANIFEST_DIR="$2"
-          MANIFEST_BRANCH="$3"
-          LUNCH_TARGET="$4"
-          EVO_BUILD_TYPE="$5"
-          SKIP_SYNC="$6"
-          BUILD_INCREMENTAL="$7"
-          PREV_TARGET_FILES="$8"
+          if [ -f "$HOME/.config/emeraldhos3/env.sh" ]; then
+            source "$HOME/.config/emeraldhos3/env.sh"
+          fi
 
           mkdir -p "$BUILD_DIR"
           if [ "$SKIP_SYNC" != "true" ]; then
-            "$MANIFEST_DIR/scripts/sync-sources.sh" --branch "$MANIFEST_BRANCH" "$BUILD_DIR"
+            if [ -d "$BUILD_DIR/.repo" ]; then
+              # Remove generated directory from prior apply-patches.sh so repo's <linkfile> won't fail.
+              rm -rf "$BUILD_DIR/vendor/xiaomi/emerald-platform-deps"
+              patch_dir="$BUILD_DIR/device/xiaomi/emerald/build/patches"
+              for entry in \
+                "build/make:build-make.patch" \
+                "frameworks/base:frameworks-base.patch" \
+                "packages/modules/Bluetooth:bluetooth-a2dp-pending-start.patch"; do
+                proj="${entry%%:*}"
+                patch="$patch_dir/${entry#*:}"
+                if [ -d "$BUILD_DIR/$proj/.git" ] && [ -f "$patch" ] && \
+                  git -C "$BUILD_DIR/$proj" apply --reverse --check "$patch" 2>/dev/null; then
+                  git -C "$BUILD_DIR/$proj" apply --reverse "$patch"
+                  echo "Reversed prior Emerald patch in $proj before sync"
+                fi
+              done
+            fi
+            SYNC_ARGS=(--checkout "$BUILD_DIR" --branch "$MANIFEST_BRANCH")
+            if [ "$FORCE_SYNC" = "true" ]; then
+              SYNC_ARGS+=(--force-sync)
+            fi
+            "$MANIFEST_DIR/scripts/sync-sources.sh" "${SYNC_ARGS[@]}"
           fi
 
           cd "$BUILD_DIR"
-          rm -rf vendor/xiaomi/emerald-platform-deps
           ./device/xiaomi/emerald/build/apply-patches.sh
 
           export EVO_BUILD_TYPE
